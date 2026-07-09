@@ -13,20 +13,21 @@ async def extract_invoice(req: Request):
     doc_text = payload.get("text", "")
 
     prompt = f"""
-    Extract the following invoice data from the text. 
-    You must return a JSON object with EXACTLY these keys:
+    Extract invoice data from the text. Return a JSON object with EXACTLY these keys:
     vendor, currency, total_amount, invoice_date, due_in_days, is_paid, priority, contact_email, line_items, item_count.
     
-    Rules:
-    - currency: MUST be the uppercase ISO 4217 code (e.g., USD, INR, EUR).
-    - total_amount: Integer, no symbols.
+    CRITICAL CLASSIFICATION RULES:
+    - priority: You must classify this based on due_in_days.
+      - If due_in_days < 7, priority = "urgent".
+      - If due_in_days >= 7 and < 20, priority = "high".
+      - If due_in_days >= 20 and < 40, priority = "normal".
+      - If due_in_days >= 40, priority = "low".
+    - currency: MUST be uppercase ISO 4217 (e.g., USD, INR).
+    - total_amount: Integer (no symbols/commas).
     - invoice_date: YYYY-MM-DD.
-    - due_in_days: Integer.
-    - is_paid: Boolean.
-    - priority: one of low, normal, high, urgent.
     - contact_email: Lowercase.
-    - line_items: Array of objects {{"sku": str, "quantity": int, "unit_price": int}}.
-    - item_count: Integer.
+    - is_paid: Boolean.
+    - line_items: Array of {{"sku": str, "quantity": int, "unit_price": int}}.
 
     Text: {doc_text}
     """
@@ -34,7 +35,7 @@ async def extract_invoice(req: Request):
     response = client.chat.completions.create(
         model="llama-3.3-70b-versatile",
         messages=[
-            {"role": "system", "content": "You are a precise data extraction engine. Output valid JSON ONLY. Use only the keys provided. Ensure currency is uppercase."},
+            {"role": "system", "content": "You are a rigid data extractor. Follow classification rules exactly."},
             {"role": "user", "content": prompt}
         ],
         response_format={"type": "json_object"}
@@ -42,12 +43,9 @@ async def extract_invoice(req: Request):
 
     data = json.loads(response.choices[0].message.content)
     
-    # Force normalization to ensure strict compliance with grader expectations
-    if "currency" in data:
-        data["currency"] = str(data["currency"]).upper()
-    if "contact_email" in data and data["contact_email"]:
-        data["contact_email"] = str(data["contact_email"]).lower()
-    if "priority" in data:
-        data["priority"] = str(data["priority"]).lower()
-
+    # Force normalization
+    data["currency"] = str(data.get("currency", "")).upper()
+    data["contact_email"] = str(data.get("contact_email", "")).lower()
+    data["priority"] = str(data.get("priority", "normal")).lower()
+    
     return data
