@@ -3,49 +3,114 @@ import json
 from fastapi import FastAPI, Request
 from groq import Groq
 
-client = Groq(api_key=os.getenv("GROQ_API_KEY"))
 app = FastAPI()
 
-@app.post("/invoice-extraction")
+client = Groq(api_key=os.environ["GROQ_API_KEY"])
+
+REQUIRED_KEYS = [
+    "vendor",
+    "currency",
+    "total_amount",
+    "invoice_date",
+    "due_in_days",
+    "is_paid",
+    "priority",
+    "contact_email",
+    "line_items",
+    "item_count",
+]
+
+
 @app.post("/")
+@app.post("/invoice-extraction")
 async def extract_invoice(req: Request):
     payload = await req.json()
-    doc_text = payload.get("text", "")
+
+    text = payload.get("text", "")
+    schema = payload.get("schema", {})
 
     prompt = f"""
-    Extract invoice data from the text. Return a JSON object with EXACTLY these keys:
-    vendor, currency, total_amount, invoice_date, due_in_days, is_paid, priority, contact_email, line_items, item_count.
-    
-    CRITICAL CLASSIFICATION RULES:
-    - priority: You must classify this based on due_in_days.
-      - If due_in_days < 7, priority = "urgent".
-      - If due_in_days >= 7 and < 20, priority = "high".
-      - If due_in_days >= 20 and < 40, priority = "normal".
-      - If due_in_days >= 40, priority = "low".
-    - currency: MUST be uppercase ISO 4217 (e.g., USD, INR).
-    - total_amount: Integer (no symbols/commas).
-    - invoice_date: YYYY-MM-DD.
-    - contact_email: Lowercase.
-    - is_paid: Boolean.
-    - line_items: Array of {{"sku": str, "quantity": int, "unit_price": int}}.
+You are an invoice information extraction engine.
 
-    Text: {doc_text}
-    """
+Return ONLY a valid JSON object.
+
+The JSON MUST exactly follow this schema:
+
+{json.dumps(schema, indent=2)}
+
+Extraction rules:
+
+- vendor: exactly as written.
+- currency: ISO 4217 code (USD, EUR, GBP, INR, JPY).
+- total_amount: integer in the major currency unit.
+- invoice_date: YYYY-MM-DD.
+- due_in_days: convert payment terms (Net 30 -> 30, two weeks -> 14, etc.).
+- is_paid: infer from wording.
+- priority: extract or infer ONLY from the document wording. Do NOT derive it from due_in_days.
+- contact_email: lowercase.
+- line_items: preserve original order.
+- item_count: number of line_items.
+
+Return exactly these keys and no others:
+
+vendor
+currency
+total_amount
+invoice_date
+due_in_days
+is_paid
+priority
+contact_email
+line_items
+item_count
+
+Document:
+
+{text}
+"""
 
     response = client.chat.completions.create(
         model="llama-3.3-70b-versatile",
+        temperature=0,
+        response_format={"type": "json_object"},
         messages=[
-            {"role": "system", "content": "You are a rigid data extractor. Follow classification rules exactly."},
-            {"role": "user", "content": prompt}
+            {
+                "role": "system",
+                "content": "You extract invoice data and return only valid JSON.",
+            },
+            {
+                "role": "user",
+                "content": prompt,
+            },
         ],
-        response_format={"type": "json_object"}
     )
 
     data = json.loads(response.choices[0].message.content)
-    
-    # Force normalization
+
+    # Normalize fields
     data["currency"] = str(data.get("currency", "")).upper()
     data["contact_email"] = str(data.get("contact_email", "")).lower()
-    data["priority"] = str(data.get("priority", "normal")).lower()
-    
-    return data
+    data["priority"] = str(data.get("priority", "")).lower()
+
+    # Ensure line_items exists
+    if not isinstance(data.get("line_items"), list):
+        data["line_items"] = []
+
+    # Normalize line items
+    normalized_items = []
+    for item in data["line_items"]:
+        normalized_items.append({
+            "sku": str(item.get("sku", "")),
+            "quantity": int(item.get("quantity", 0)),
+            "unit_price": int(item.get("unit_price", 0)),
+        })
+
+    data["line_items"] = normalized_items
+    data["item_count"] = len(normalized_items)
+
+    # Return only required keys
+    cleaned = {}
+    for key in REQUIRED_KEYS:
+        cleaned[key] = data.get(key)
+
+    return cleaned
